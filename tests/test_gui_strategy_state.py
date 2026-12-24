@@ -431,6 +431,46 @@ def test_results_page_charts_stop_on_the_knockout_day(
         app.destroy()
 
 
+@pytest.mark.parametrize("real_vol", ["0.05", "0.6"], ids=["正价差", "负价差"])
+def test_vol_spread_is_described_by_vol_side_not_by_seller(real_vol):
+    """价差对谁有利看谁在做空波动率，与头寸是卖出还是买入无关。
+
+    卖出累计、雪球是做多波动率。摘要写过「正=卖方优势」，对它们正好说反；
+    正数配盈利的绿色、负数配亏损的红色，也是同一种误导。
+    """
+    app = _fresh_app()
+    try:
+        app._real_vol_var.set(real_vol)
+        backtest = app._build_backtest(app._collect_gui_state())
+        backtest.run()
+        assert (backtest._results["vol_spread"] > 0) == (real_vol == "0.05")
+        app._show_results(backtest)
+        app.update_idletasks()
+
+        text = app._summary_text
+        assert "卖方优势" not in text.get("1.0", "end")
+        assert "正=对做空波动率的一方有利" in text.get("1.0", "end")
+        start = text.search("波动率价差", "1.0")
+        columns = range(len(text.get(start, f"{start} lineend")))
+        tags = {tag for column in columns
+                for tag in text.tag_names(f"{start} + {column} chars")}
+        assert not tags & {"value_pos", "value_neg"}
+
+        def fills(ax):
+            return {tuple(area.get_facecolor()[0][:3])
+                    for area in ax.collections}
+
+        # 滚动对比图与价差图用同一套颜色，且不能与累计盈亏图的红绿相同。
+        rolling, _cumulative, spread, _returns = app._vol_figure.get_axes()
+        pnl = app._chart_figure.get_axes()[5]
+        assert len(fills(pnl)) == 2
+        assert len(fills(spread)) == 2
+        assert fills(rolling) == fills(spread)
+        assert not fills(spread) & fills(pnl)
+    finally:
+        app.destroy()
+
+
 def test_degenerate_multi_path_stats_still_render_the_distribution_tab():
     """真实控件树上跑一遍：全等 PnL 不再让分布页（进而整页结果）崩掉。"""
     import tkinter as tk

@@ -255,8 +255,9 @@ class ResultsMixin:
         _section("【波动率分析】")
         _kv("成交隐含波动率  ", f"{r['implied_vol'] * 100:>11.2f}%")
         _kv("已实现波动率    ", f"{r['realized_vol'] * 100:>11.2f}%")
-        vs = r['vol_spread'] * 100
-        _kv("波动率价差      ", f"{vs:>11.2f}%  (正=卖方优势)", _val_color(vs))
+        # 不按正负上色：卖出的结构有的做空波动率、有的做多，正数不等于有利。
+        _kv("波动率价差      ", f"{r['vol_spread'] * 100:>11.2f}%")
+        _ins("  注：隐含 − 已实现，正=对做空波动率的一方有利。\n", "label")
         _sep()
 
         _section("【Greeks 统计】")
@@ -474,11 +475,12 @@ class ResultsMixin:
                      label=f'隐含波动率 {implied*100:.1f}%')
         ax1.plot(days, rolling * 100, 'b-', linewidth=1.2,
                  label='滚动已实现波动率(20d)')
+        # 填色只分高低，不用盈亏图的红绿，免得被看成赚亏；(3) 用同一套颜色。
         ax1.fill_between(days, implied * 100, rolling * 100,
-                         where=rolling > implied, alpha=0.15, color='red',
+                         where=rolling > implied, alpha=0.2, color='orange',
                          label='已实现 > 隐含')
         ax1.fill_between(days, implied * 100, rolling * 100,
-                         where=rolling <= implied, alpha=0.15, color='green',
+                         where=rolling <= implied, alpha=0.2, color='steelblue',
                          label='已实现 ≤ 隐含')
         ax1.set_title('滚动已实现波动率 vs 隐含波动率', fontsize=10)
         ax1.set_xlabel(x_label, fontsize=8)
@@ -506,9 +508,9 @@ class ResultsMixin:
         ax3.plot(days, vol_diff, 'k-', linewidth=1.0)
         ax3.axhline(y=0, color='gray', linestyle='--', alpha=0.5)
         ax3.fill_between(days, 0, vol_diff,
-                         where=vol_diff >= 0, alpha=0.2, color='green')
+                         where=vol_diff >= 0, alpha=0.2, color='steelblue')
         ax3.fill_between(days, 0, vol_diff,
-                         where=vol_diff < 0, alpha=0.2, color='red')
+                         where=vol_diff < 0, alpha=0.2, color='orange')
         ax3.set_title('波动率价差 (隐含 − 滚动已实现)', fontsize=10)
         ax3.set_xlabel(x_label, fontsize=8)
         ax3.set_ylabel('价差 (%)', fontsize=8)

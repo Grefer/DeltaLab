@@ -1826,7 +1826,7 @@ class HedgeBacktest:
             rolling_realized[i] = np.std(log_ret[:i], ddof=1) * np.sqrt(ann_factor) if i > 1 else 0.0
         rolling_realized[0] = 0.0
 
-        # 波动率价差：隐含 - 已实现（正值 → 卖方有优势）
+        # 波动率价差：隐含 - 已实现（正值对做空波动率的一方有利，不等于卖方）
         vol_spread = implied_vol - realized_vol
 
         # 逐 bar 累计已实现波动率

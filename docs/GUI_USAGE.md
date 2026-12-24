@@ -670,7 +670,10 @@ CSV / Wind 始终以实际交易日组为准，不接受 GUI 手工覆盖。固�
   - `期权 MtM 盈亏` = `Σ -position·(V[i]-V[i-1])·quantity` —— 期权方价值变动（卖方视角下取负）
   - `累计交易成本` = `Σ TC[i]`
   - `对冲误差` = `position·V[0]·quantity + Σ hedge_daily − Σ TC − position·V[-1]·quantity`，对应 `hedge_backtest.py:620`
-- **波动率分析**：`成交隐含波动率` 直接来自 `option.sigma`；`已实现波动率` 用全样本 bar 级对数收益年化。
+- **波动率分析**：`成交隐含波动率` 直接来自 `option.sigma`；`已实现波动率` 用全样本 bar 级对数收益年化；
+  `波动率价差` = 隐含 − 已实现，正值对做空波动率的一方有利。
+  做空的不一定是卖方：卖出香草、亚式是做空波动率，卖出雪球和多数累计是做多，买入则反过来。
+  例外是气囊和敲出增强·区间固赔累计：Gamma 沿途会变号，没有固定的方向。
 - **Greeks 统计**：表格列出实际期权仓位的 Delta/Gamma/Vega/Theta/Rho，即
   `portfolio Greek = -position × quantity × raw Greek`；底层仍保留每份多头
   claim 的 `raw Greek` 字段供定价与兼容调用。
@@ -684,9 +687,9 @@ Gamma、组合 Vega、组合 Theta、累计盈亏（绿/红填色表示正负）
 
 ### 6.3 波动率分析（`_show_vol_chart`）
 
-- (1) 滚动 RV(20d) vs IV，填色表示 RV 与 IV 大小关系（红=RV>IV）。
+- (1) 滚动 RV(20d) vs IV，填色只表示 RV 与 IV 的大小关系（橙=RV>IV，蓝=RV≤IV），不代表盈亏。
 - (2) 累计 RV 与 IV 的收敛对比。
-- (3) 价差时间序列 = IV − 滚动 RV，正值（绿色）表示卖方相对有利。
+- (3) 价差时间序列 = IV − 滚动 RV，填色同 (1)。正值对做空波动率的一方有利，见 6.1。
 - (4) 日收益直方图叠 IV 正态、RV 正态；其中日 IV σ = `IV / sqrt(ANNUAL_DAYS)` 转换为百分比（`ANNUAL_DAYS=243`，见 `pricing/constants.py`）。
 
 ### 6.4 盈亏分布（`_show_dist_chart`）
@@ -696,7 +699,7 @@ Gamma、组合 Vega、组合 Theta、累计盈亏（绿/红填色表示正负）
 - (1) 总盈亏直方图 + 均值线 + 5% VaR 线
 - (2) 对冲误差直方图
 - (3) 已实现波动率分布
-- (4) 总盈亏 vs (IV−RV) 散点 + 线性拟合（斜率正常应为正：RV 比 IV 低越多，卖方赚得越多）
+- (4) 总盈亏 vs (IV−RV) 散点 + 线性拟合。斜率方向看头寸：做空波动率通常为正，做多通常为负；没有固定方向的结构（见 6.1）可能接近 0。
 
 ### 6.5 结构分析（`_show_structure`）
 
