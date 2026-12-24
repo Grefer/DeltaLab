@@ -88,8 +88,8 @@ class Option_AS(OptionBase):
         if self.T < 0:
             raise ValueError(f"T must be non-negative, got {self.T}")
         if self.T == 0:
-            observations = np.r_[sr, float(self.s0)]
-            return float(self._payoff_from_observations(observations))
+            # 到期日收盘价已经在 sr 里，再拼一次 s0 会重复计入均价。
+            return float(self._payoff_from_observations(sr))
 
         S = McGbmQ(self.s0, self.r - self.q, self.sigma, self.T * dt, self.nPath, nStep,
                    seed=self.mc_seed, draw_steps=self.mc_draw_steps)

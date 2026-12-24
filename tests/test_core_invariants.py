@@ -8,6 +8,7 @@
 3. _rescale_option_to_real_s0 字段白名单完整性。
 4. run_multi 多路径间 MC 采样独立（P0-1 回归测试）。
 5. get_greeks 使用 CRN：bump 之间共享 mc_seed（P1-1 回归测试）。
+6. step_forward 记进 sr 的是当天收盘价，不是前一天的。
 
 所有测试都只用合成数据 / 解析解，不依赖 Wind 终端。
 """
@@ -184,14 +185,15 @@ def test_option_as_invalid_optiontype_raises():
 
 def test_option_as_expiry_payoff_uses_realized_observations_and_spot():
     """Asian / EnhanceAsian 在 T=0 时应返回到期 payoff，而不是 None。"""
-    opt = Option_AS(optiontype="Asian", s0=115.0, sr=[100.0, 105.0, 110.0],
+    opt = Option_AS(optiontype="Asian", s0=115.0,
+                    sr=[100.0, 105.0, 110.0, 115.0],
                     K=106.0, E=108.0, T=0, N=3, sigma=0.15, cp=1,
                     minPay=0.0, maxPay=999999.0, r=0.03, q=0.03, nPath=1000)
-    # T=0 时当前 s0 是最新观察价；last 3 = [105, 110, 115]，均值 110。
+    # 到期日收盘价已在 sr 里，不能再拼一次 s0；last 3 = [105, 110, 115]，均值 110。
     assert abs(opt.get_price() - 4.0) < 1e-12
 
     enhanced_put = Option_AS(optiontype="EnhanceAsian", s0=115.0,
-                             sr=[100.0, 105.0, 110.0], K=110.0, E=108.0,
+                             sr=[100.0, 105.0, 110.0, 115.0], K=110.0, E=108.0,
                              T=0, N=3, sigma=0.15, cp=-1,
                              minPay=0.0, maxPay=999999.0,
                              r=0.03, q=0.03, nPath=1000)
@@ -864,3 +866,130 @@ def test_plot_error_dist_handles_degenerate_errors(monkeypatch):
         figure = bt.plot_error_dist(errors)
         assert figure is not None
         matplotlib.pyplot.close(figure)
+
+
+# ---------------------------------------------------------------------------
+# 9) step_forward：记进 sr 的是当天收盘价
+# ---------------------------------------------------------------------------
+#
+# sr = 第 1 个观察日到最近一个已收盘日的收盘价，收盘后估值时含今天。
+# 此前记的是前一天的：推进 k 天后 sr 是 [S0 … S(k-1)]，入场价被当成第 1 个
+# 观察日的价格，今天的敲入敲出、到期日的赔付都不在里面。
+
+_STEP_DAYS = 10
+
+_STEP_STRUCTURES = (
+    "Opt_Decumulator", "Opt_Decumulator_Back", "Opt_Decumulator_Fix",
+    "Opt_Decumulator_Fix_E", "Opt_EnDecumulator", "Opt_EnDecumulator_Fix",
+    "Opt_ASGQ_call_put", "Opt_ASGQ_EP", "Opt_ASGQ_EF", "Opt_ASGQ_EFF",
+    "Opt_ASGQ_DP", "Opt_ASGQ_DF", "Opt_ASGQ_DFF",
+    "Asian", "EnhanceAsian", "Opt_Airbag", "Opt_Snowball",
+)
+
+
+def _step_contract(structure, cp, s0, sr):
+    """总期限 _STEP_DAYS 天的合约：已实现收盘价为 sr，最新价为 s0。
+
+    行权价和障碍按 cp 摆在 100 两侧，离得够近，随机路径走得到敲入和敲出。
+    """
+    left = _STEP_DAYS - len(sr)
+    observ = list(range(1, _STEP_DAYS + 1))
+    mc = dict(r=0.03, q=0.01, nPath=200)
+    if structure in ("Asian", "EnhanceAsian"):
+        return Option_AS(structure, s0, sr, K=100.0, E=100.0, T=left, N=6,
+                         sigma=0.3, cp=cp, minPay=0.0, maxPay=float("inf"),
+                         **mc)
+    if structure == "Opt_Airbag":
+        return Option_AB(structure, s0, sr, K=100.0, KI=100.0 - 6 * cp,
+                         T_days=left, observ=observ, sigma=0.3,
+                         pr=0.8, pr_ki=1.0, cp=cp, **mc)
+    if structure == "Opt_Snowball":
+        return Option_SNB(structure, s00=100.0, s0=s0, K=100.0,
+                          KI=100.0 + 6 * cp, KO=100.0 - 4 * cp, T=left,
+                          sigma=0.3, coupon=0.12, coupon_ko=0.12, margin=0.0,
+                          act=1, cp=cp, sr=sr, ko_observ=[5, 10],
+                          margin_call=True, **mc)
+    return Option_DE(structure, s0, sr, K=100.0 - 4 * cp, T_over=len(sr),
+                     T_days=left, observ=observ, sigma=0.3,
+                     H=100.0 + 8 * cp, N=2, cp=cp,
+                     fix=2.0, P=100.0, amount=1.5, **mc)
+
+
+@pytest.mark.parametrize("cp", [1, -1])
+@pytest.mark.parametrize("structure", _STEP_STRUCTURES)
+def test_step_forward_equals_contract_built_from_realized_closes(structure, cp):
+    """推进到第 k 天的合约，价格等于用 [S1 … Sk] 直接新建的合约。"""
+    # 要 4 条路径：单独一条总有几个结构碰不到障碍，新旧口径恰好同价，拦不住。
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        closes = (100.0 * np.exp(np.cumsum(
+            rng.normal(0.0, 0.03, _STEP_DAYS)))).tolist()
+        stepped = _step_contract(structure, cp, 100.0, [])
+        for day, close in enumerate(closes, start=1):
+            stepped.step_forward(close)
+            fresh = _step_contract(structure, cp, close, closes[:day])
+            assert stepped.get_price() == pytest.approx(
+                fresh.get_price(), abs=1e-9), f"seed={seed} 第 {day} 天"
+
+
+_HAND_MC = dict(r=0.0, q=0.0, nPath=2000)
+
+
+def _hand_decumulator():
+    return Option_DE("Opt_Decumulator", 105.0, [], K=100.0, T_over=0,
+                     T_days=3, observ=[1, 2, 3], sigma=0.2, H=110.0, N=2,
+                     cp=1, **_HAND_MC)
+
+
+def _hand_asian():
+    return Option_AS("Asian", 100.0, [], K=100.0, E=100.0, T=3, N=3,
+                     sigma=1e-6, cp=1, minPay=0.0, maxPay=float("inf"),
+                     **_HAND_MC)
+
+
+def _hand_airbag():
+    return Option_AB("Opt_Airbag", 100.0, [], K=100.0, KI=90.0, T_days=3,
+                     observ=[1, 2, 3], sigma=0.2, pr=0.8, pr_ki=1.0, cp=1,
+                     **_HAND_MC)
+
+
+def _hand_snowball():
+    return Option_SNB("Opt_Snowball", s00=100.0, s0=100.0, K=100.0, KI=75.0,
+                      KO=103.0, T=5, sigma=0.2, coupon=0.12, coupon_ko=0.12,
+                      margin=0.0, act=1, cp=-1, sr=[], ko_observ=[3, 5],
+                      margin_call=True, **_HAND_MC)
+
+
+@pytest.mark.parametrize(("make", "closes", "want"), [
+    # 4；98 低于行权价，双倍 -4；6
+    pytest.param(_hand_decumulator, [104, 98, 106], 6.0,
+                 id="decumulator-expiry"),
+    # 4；111 >= 110 敲出，当天及之后不再累计
+    pytest.param(_hand_decumulator, [104, 111, 106], 4.0,
+                 id="decumulator-knocked-out-day-2"),
+    # 两天都是 110，波动率约为 0，第 3 天也是 110
+    pytest.param(_hand_asian, [110, 110], 10.0, id="asian-day-2"),
+    # 85 <= 90 敲入，按 100% 参与：85 - 100
+    pytest.param(_hand_airbag, [102, 104, 85], -15.0,
+                 id="airbag-knocked-in-at-expiry"),
+    # 未敲入，80% 参与：0.8 * (110 - 100)
+    pytest.param(_hand_airbag, [102, 104, 110], 8.0, id="airbag-expiry"),
+    # 70 <= 75 敲入且未敲出：70 - 100
+    pytest.param(_hand_snowball, [90, 90, 90, 90, 70], -30.0,
+                 id="snowball-knocked-in-at-expiry"),
+    # 第 3 天 102 < 103 未敲出；剩下 2 天敲不敲出都是 5 天票息
+    pytest.param(_hand_snowball, [100, 104, 102], 100 * 0.12 * 5 / ANNUAL_DAYS,
+                 id="snowball-not-knocked-out-on-observation"),
+])
+def test_hand_calculated_values_after_stepping(make, closes, want):
+    """手算例子：直接推进、走一遍回测，两条路都要得到手算值。"""
+    option = make()
+    entry = option.s0
+    for close in closes:
+        option.step_forward(float(close))
+    assert option.get_price() == pytest.approx(want, abs=1e-6)
+
+    result = HedgeBacktest(
+        make(), np.array([entry, *closes], dtype=float), multiplier=0,
+        evaluation_days=len(closes)).run()
+    assert result["opt_value"][-1] == pytest.approx(want, abs=1e-6)

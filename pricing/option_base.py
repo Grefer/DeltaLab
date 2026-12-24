@@ -259,9 +259,16 @@ class OptionBase:
         raise NotImplementedError
 
     def step_forward(self, new_price):
-        """推进一个交易日：当前 s0 进入历史记录，更新为新价格，时间减一天"""
+        """推进一个交易日：当天收盘价 new_price 记进 sr 并成为最新价，时间减一天。
+
+        sr 的统一口径：第 1 个观察日到最近一个已收盘日的收盘价，收盘后估值时
+        含今天；len(sr) + 剩余天数 = 总观察日数；s0 是最新价。
+
+        不要改成"sr 不含今天、定价时再拼上 s0"：get_greeks 会平移 s0，今天
+        已经发生的敲入敲出会跟着被改掉。
+        """
         if hasattr(self, 'sr'):
-            self.sr = list(self.sr) + [self.s0]
+            self.sr = list(self.sr) + [new_price]
         self.s0 = new_price
         self._decrement_time()
         # 跨日后重置日内 elapsed，避免 bump copy 继承残值

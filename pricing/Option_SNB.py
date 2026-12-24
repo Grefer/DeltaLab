@@ -75,7 +75,8 @@ class Option_SNB(OptionBase):
     r, q : float
         无风险利率、分红率。
     sr : list, optional
-        已实现价格序列（不含当前 s0）。默认空。
+        已实现收盘价序列：第 1 个交易日到最近一个已收盘日，收盘后估值时含今天，
+        不含入场价 s00；len(sr) + T = 产品全期交易日数。默认空。
     startdate, enddate : str, optional
         起息日 / 到期日（"YYYYMMDD"）。act = 0 或使用 ko_date 时需要。
     ko_observ : list, optional

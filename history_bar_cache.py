@@ -180,7 +180,9 @@ def _digest_path(path):
 #   1 → 2  熔断当天直接结算：熔断日及之后按「熔断日价格 − 保障价格」恒定结算，
 #          整笔按熔断当日的因子折回 0 时刻（ASGQ 七个熔断结构）；
 #          ASGQ_call_put 的未熔断腿改为到期一次折现，消除障碍处的人造跳变。
-PRICER_VERSION = 2
+#   2 → 3  step_forward 记进 sr 的改为当天收盘价。此前记的是前一天的，累计、
+#          亚式、气囊、雪球的回测里历史价格整体晚一天。
+PRICER_VERSION = 3
 
 
 def key_for(spec, strategy_name):
