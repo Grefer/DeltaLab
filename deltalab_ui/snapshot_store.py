@@ -40,9 +40,11 @@ from pricing import (
     summarize_strategy_result,
 )
 from pricing.hedge_backtest import (
+    _expiry_terminal_index,
     _infer_intraday_steps,
     _rescale_option_to_real_s0,
     _rescale_strategy_to_real_s0,
+    _trading_day_close_indices,
     format_band_value,
 )
 
@@ -276,10 +278,18 @@ class SnapshotStoreMixin:
         """
         import pandas as pd
         results = getattr(bt, "_results", None) or {}
-        prices = np.asarray(results.get("prices", ()), dtype=float)
+        # 行情取回测对象上的，不取结果里的：提前敲出时结果只到敲出日，而评估
+        # 天数仍是完整期限，拿这两样去重建，引擎会嫌行情不够长。
+        prices = np.asarray(getattr(bt, "prices", ()), dtype=float)
         if prices.size < 2:
             return {}
-        timestamps = results.get("timestamps")
+        timestamps = getattr(bt, "timestamps", None)
+        history = getattr(bt, "_full_price_history", None)
+        if timestamps is not None and history is not None:
+            # 窗口后面还有行情就多存一根。引擎只检查序列里最后一个交易日是否
+            # 收盘，正好截到窗口末日的话，那天缺尾盘就会在重建时被拒绝。
+            path = history.iloc[:prices.size + 1]
+            prices, timestamps = path.to_numpy(dtype=float), path.index
         index = None
         if timestamps is not None:
             try:
@@ -338,6 +348,31 @@ class SnapshotStoreMixin:
             )
         raise ValueError(f"未知对冲策略: {name}")
 
+    @staticmethod
+    def _closed_days_before_knockout(series, steps_per_day, evaluation_days):
+        """2.0.0 及以前的配方，行情只存到敲出那根 bar；返回其中已收盘的天数。
+
+        行情够评估天数的配方返回 None，照原样重建即可。
+
+        敲出那根不一定是收盘：旧版判定日内行情时会取到观察日之后的盘中
+        bar。末日没走完就不算，否则引擎会把那根当成收盘价。
+        """
+        import pandas as pd
+        if evaluation_days is None:
+            return None
+        if not isinstance(series.index, pd.DatetimeIndex):
+            days = (len(series) - 1) // steps_per_day
+            return days if days < evaluation_days else None
+        closes = _trading_day_close_indices(series.index)
+        days = int(np.count_nonzero(closes > 0))
+        if days >= evaluation_days:
+            return None
+        try:
+            _expiry_terminal_index(series.index, days, steps_per_day)
+        except ValueError:
+            days -= 1
+        return days
+
     def _replay_saved_snapshot(self, snapshot):
         """取这条快照的逐 bar 明细，返回 ``(回测对象, 是否重算过)``。
 
@@ -380,6 +415,10 @@ class SnapshotStoreMixin:
                 option, float(series.iloc[0]))
             strategy = _rescale_strategy_to_real_s0(strategy, info["ratio"])
 
+        steps_per_day = int(recipe.get("steps_per_day", 1) or 1)
+        evaluation_days = recipe.get("evaluation_days")
+        knockout_days = SnapshotStoreMixin._closed_days_before_knockout(
+            series, steps_per_day, evaluation_days)
         bt = HedgeBacktest(
             option, series,
             tc_rate=recipe.get("tc_rate", 0.0),
@@ -387,12 +426,16 @@ class SnapshotStoreMixin:
             quantity=recipe.get("quantity", 1.0),
             multiplier=recipe.get("multiplier", 5),
             strategy=strategy,
-            steps_per_day=int(recipe.get("steps_per_day", 1) or 1),
+            steps_per_day=steps_per_day,
             slippage_bps=recipe.get("slippage_bps", 0.0),
             force_day_close_hedge=bool(
                 recipe.get("force_day_close_hedge", False)),
-            evaluation_days=recipe.get("evaluation_days"),
+            evaluation_days=(
+                evaluation_days if knockout_days is None else knockout_days),
         )
+        if knockout_days is not None:
+            # 结果里披露的仍是当时配置的评估天数，不是行情剩下的那几天。
+            bt.evaluation_days = evaluation_days
         bt._gui_meta = dict(recipe.get("gui_meta", {})) or {
             "cls_name": cls_name,
             "subtype": recipe.get("subtype"),
@@ -405,6 +448,11 @@ class SnapshotStoreMixin:
             bt._results = cached
             return bt, False
         bt.run()
+        if knockout_days is not None and not bt._results["knocked_out"]:
+            raise ValueError(
+                "这条结果由旧版本保留，行情只存到当时判定敲出的那一刻。现在改按"
+                "观察日收盘价判定，这段行情里没有敲出，无法重算明细；"
+                "请重新回测并保留。")
         history_bar_cache.store_recipe(recipe, dict(bt._results or {}))
         return bt, True
 

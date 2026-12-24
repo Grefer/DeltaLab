@@ -3321,6 +3321,222 @@ def test_pool_detail_cache_separates_option_subtypes():
     assert len(set(keys.values())) == len(keys), keys
 
 
+# ---------------------------------------------------------------------------
+#  提前敲出的雪球：保留后要能加载明细
+# ---------------------------------------------------------------------------
+
+def _path_from_closes(closes, *, intraday):
+    """把每日收盘价铺成行情：日频多一个建仓日；日内从建仓日首根起每天 4 根。
+
+    日内每天的前三根沿用前一天的收盘价，最后一根才是当天收盘价。
+    """
+    if not intraday:
+        return pd.Series(
+            [100.0, *closes],
+            index=pd.bdate_range("2024-01-02", periods=len(closes) + 1))
+    bars, previous = {}, 100.0
+    for day, close in zip(
+            pd.bdate_range("2024-01-02", periods=len(closes)), closes):
+        for clock in ("10:30", "11:30", "14:00"):
+            bars[pd.Timestamp(f"{day.date()} {clock}")] = previous
+        bars[pd.Timestamp(f"{day.date()} 15:00")] = previous = close
+    return pd.Series(bars)
+
+
+# 第 3 日收盘 104 高于敲出价 103；之后跌回去，后三天用错了会反映在结果里。
+_KNOCKED_OUT_ON_DAY_3 = (101.0, 102.0, 104.0, 99.0, 98.0, 97.0)
+
+
+def _retain_snowball(app, source, path, tmp_path, monkeypatch, *, spd="1"):
+    """填表跑一次 6 日雪球（第 3、6 日观察，敲出价 103）并保留，返回回测对象。
+
+    ``path`` 为 None 时用模拟行情，那条路径第 3 日收盘在 105 以上。
+    """
+    app._class_var.set("雪球期权 (Snowball)")
+    app._on_option_class_change(None)
+    for field, value in {
+            "T": 6, "first_obs_d": 3, "obs_period_d": 3,
+            "KO": 103, "nPath": 200}.items():
+        app._param_entries[field][0].set(str(value))
+    app._source_var.set(source)
+    if source == "simulate":
+        app._real_vol_var.set("0.6")
+        app._seed_var.set("1")
+    elif source == "csv":
+        csv_path = tmp_path / "snowball.csv"
+        path.rename("close").rename_axis("date").to_csv(csv_path)
+        app._csv_path_var.set(str(csv_path))
+    else:
+        for fetch in ("get_close_prices", "get_intraday_close"):
+            monkeypatch.setattr(
+                f"pricing.wind_data.{fetch}", lambda *_a, **_k: path)
+        app._wind_code_var.set("000905.SH")
+        app._wind_auto_start_var.set(False)
+        app._wind_start_var.set(str(path.index[0].date()))
+        app._wind_end_var.set(str(path.index[-1].date()))
+    if path is not None and path.index[-1].hour:
+        # Wind 的粒度按策略推导，每日收盘只取日频，固定间隔才取分钟行情。
+        app._strategy_var.set(gui_app.STRATEGY_DISPLAY["hedge_band"])
+    _snapshot, backtest = _run_and_retain(app, "敲出 #01", spd=spd)
+    return backtest
+
+
+def _load_detail(app, monkeypatch):
+    """右键「加载明细」，返回 (加载出来的回测对象, 弹出的错误文字)。"""
+    errors = []
+    monkeypatch.setattr(
+        snapshot_store.messagebox, "showerror",
+        lambda _title, message, **_kwargs: errors.append(message))
+    app._focused_saved_backtest_id = lambda: "result-0001"
+    app._latest_backtest = None
+    app._load_saved_snapshot_detail()
+    return app._latest_backtest, errors
+
+
+def _assert_same_bars(loaded, original):
+    """两份结果的每个字段逐位一致（落盘后 tuple 变 list 不算差别）。"""
+    assert loaded._results.keys() == original._results.keys()
+    for key, expected in original._results.items():
+        np.testing.assert_array_equal(
+            loaded._results[key], expected, err_msg=key)
+
+
+def _as_saved_by_an_older_version(snapshot, n_bars):
+    """改回旧版写下的配方：行情只存到敲出那根，评估天数仍是完整期限。"""
+    recipe = snapshot.replay
+    recipe["prices"] = recipe["prices"][:n_bars]
+    if recipe["index"] is not None:
+        recipe["index"] = recipe["index"][:n_bars]
+
+
+@pytest.mark.parametrize("intraday", [False, True], ids=["日频", "日内"])
+@pytest.mark.parametrize("source", ["csv", "wind", "simulate"])
+def test_knocked_out_result_loads_the_detail_it_was_retained_with(
+        source, intraday, tmp_path, monkeypatch):
+    """提前敲出的结果，重开后加载出来的明细要与保留时逐位一致。
+
+    结果里的行情只到敲出日。配方曾经存的就是这一段，评估天数却写着完整期
+    限，引擎重建时嫌行情不够长，每条提前敲出的快照都加载不出来。
+    """
+    path = None if source == "simulate" else _path_from_closes(
+        _KNOCKED_OUT_ON_DAY_3, intraday=intraday)
+    app = _persisted_app()
+    try:
+        original = _retain_snowball(
+            app, source, path, tmp_path, monkeypatch,
+            spd="4" if intraday else "1")
+        assert original._results["ko_day"] == 3
+        assert original._results["evaluation_days"] == 6
+    finally:
+        app.destroy()
+
+    reopened = _persisted_app()
+    try:
+        loaded, errors = _load_detail(reopened, monkeypatch)
+        assert not errors
+        assert "已加载" in reopened._status_var.get()
+        _assert_same_bars(loaded, original)
+
+        # 缓存删了要按配方重算，结果还得一样。
+        history_bar_cache.clear()
+        recomputed, errors = _load_detail(reopened, monkeypatch)
+        assert not errors
+        assert "重新计算" in reopened._status_var.get()
+        _assert_same_bars(recomputed, original)
+    finally:
+        reopened.destroy()
+
+
+@pytest.mark.parametrize(
+    ("source", "intraday", "bars_after_close"),
+    [
+        ("csv", False, 0), ("wind", False, 0), ("simulate", False, 0),
+        # 从建仓日首根起的日内行情，旧版拿次日第一根 bar 当观察日收盘。
+        ("csv", True, 1), ("wind", True, 1),
+    ],
+)
+def test_knocked_out_result_from_an_older_version_still_loads(
+        source, intraday, bars_after_close, tmp_path, monkeypatch):
+    """旧版保留的敲出结果只有敲出之前的行情，照样能重算出同一份明细。"""
+    path = None if source == "simulate" else _path_from_closes(
+        _KNOCKED_OUT_ON_DAY_3, intraday=intraday)
+    app = _persisted_app()
+    try:
+        original = _retain_snowball(app, source, path, tmp_path, monkeypatch)
+        assert original._results["ko_day"] == 3
+        _as_saved_by_an_older_version(
+            app._saved_backtests["result-0001"],
+            len(original._results["prices"]) + bars_after_close)
+
+        # 第一次按配方重算并补存，第二次读盘。
+        for status in ("重新计算", "已加载"):
+            loaded, errors = _load_detail(app, monkeypatch)
+            assert not errors
+            assert status in app._status_var.get()
+            _assert_same_bars(loaded, original)
+    finally:
+        app.destroy()
+
+
+@pytest.mark.parametrize(
+    "closes",
+    [(*_KNOCKED_OUT_ON_DAY_3, 96.0, 95.0),
+     (101.0, 102.0, 102.0, 99.0, 98.0, 97.0, 96.0, 95.0)],
+    ids=["提前敲出", "没有敲出"])
+@pytest.mark.parametrize("source", ["csv", "wind"])
+def test_result_loads_when_the_last_window_day_lacks_its_closing_bar(
+        source, closes, tmp_path, monkeypatch):
+    """窗口最后一天缺尾盘、后面还有行情：回测跑得通，保留后也要加载得出来。
+
+    引擎只检查序列里最后一个交易日是否收盘。配方若正好截到窗口末日，重建时
+    这一天就成了最后一天，会被当成还没收盘而拒绝。
+    """
+    path = _path_from_closes(closes, intraday=True).drop(
+        pd.Timestamp("2024-01-09 15:00"))
+    app = _persisted_app()
+    try:
+        original = _retain_snowball(app, source, path, tmp_path, monkeypatch)
+        assert original.timestamps[-1] == pd.Timestamp("2024-01-09 14:00")
+
+        for _ in ("读盘", "重算"):
+            loaded, errors = _load_detail(app, monkeypatch)
+            assert not errors
+            _assert_same_bars(loaded, original)
+            assert loaded.timestamps.equals(original.timestamps)
+            history_bar_cache.clear()
+    finally:
+        app.destroy()
+
+
+def test_wrongly_knocked_out_old_result_asks_for_a_rerun(
+        tmp_path, monkeypatch):
+    """旧版判错的敲出救不回来：后面的行情没存，只能请用户重跑。
+
+    第 3 日收盘 102 没到敲出价，旧版看的是次日第一根 105，结果停在那里。
+    """
+    path = _path_from_closes(
+        (101.0, 102.0, 102.0, 105.0, 106.0, 107.0), intraday=True)
+    path.iloc[12] = 105.0
+    app = _persisted_app()
+    try:
+        original = _retain_snowball(app, "csv", path, tmp_path, monkeypatch)
+        assert original._results["ko_day"] == 6
+        snapshot = app._saved_backtests["result-0001"]
+        _as_saved_by_an_older_version(snapshot, 13)
+
+        loaded, errors = _load_detail(app, monkeypatch)
+
+        assert loaded is None
+        assert len(errors) == 1
+        assert "敲出" in errors[0]
+        assert "重新回测" in errors[0]
+        assert "\n" not in errors[0]
+        # 没有结论的重算结果不能进缓存，否则下次就当成正常明细读回来了。
+        assert history_bar_cache.load_recipe(snapshot.replay) is None
+    finally:
+        app.destroy()
+
+
 def test_replay_without_a_recipe_fails_loudly():
     """没有配方就明确报错，不能返回一个空壳假装加载成功。"""
     app = _persisted_app()
