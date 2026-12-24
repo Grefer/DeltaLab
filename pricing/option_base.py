@@ -281,6 +281,9 @@ class OptionBase:
         （如雪球 Option_SNB）可重写：给定回测价格路径 prices（prices[0]=今日）
         与 steps_per_day，返回 (i_ko, settle_value)——i_ko 为 prices 中触发敲出
         的索引，settle_value 为敲出当日的结算价值（之后不再有现金流）。
+
+        prices 每日必须恰好 steps_per_day 根。真实日内行情做不到这一点，引擎
+        会先取出逐日收盘价，按 steps_per_day=1 传入；模拟路径原样传入。
         """
         return None
 

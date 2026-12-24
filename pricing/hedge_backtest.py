@@ -1499,9 +1499,24 @@ class HedgeBacktest:
         # 普通期权行为完全不变。截断后该日即为新"到期日"，结算价值取敲出票息。
         ko_settle = None
         ko_event = None
+        # 真实行情每个交易日的收盘 bar；第 0 根是建仓点，不算。取法与到期日
+        # 定位（_expiry_terminal_index）、下面的逐日推进相同。
+        day_closes = None
+        if self.timestamps is not None:
+            day_closes = _trading_day_close_indices(self.timestamps)
+            day_closes = day_closes[day_closes > 0]
         ko_fn = getattr(option, "knockout_event", None)
         if callable(ko_fn):
-            ko_event = ko_fn(S, spd)
+            if day_closes is None:
+                # 模拟路径：第 0 点是建仓价，之后每日恰好 spd 根
+                ko_event = ko_fn(S, spd)
+            else:
+                # 真实行情每日根数不固定，第 0 根也可能是建仓日的第一根，按
+                # spd 数下标会取到次日的 bar。只把逐日收盘价交给它判定。
+                ko_event = ko_fn(S[np.r_[0, day_closes]], 1)
+                if ko_event is not None:
+                    ko_day, ko_settle = ko_event
+                    ko_event = int(day_closes[ko_day - 1]), ko_settle
         if ko_event is not None:
             i_ko, ko_settle = ko_event
             S = S[:i_ko + 1]
@@ -1821,10 +1836,8 @@ class HedgeBacktest:
 
         # 真实时间索引按实际完成的交易日组计数；无时间戳路径才使用
         # 固定 spd 换算。Day 0 若单独成组（收盘基准点）不计入期限。
-        if run_timestamps is not None:
-            completed_days = int(np.count_nonzero(
-                _trading_day_close_indices(run_timestamps) > 0
-            ))
+        if day_closes is not None:
+            completed_days = int(np.count_nonzero(day_closes <= n))
         else:
             completed_days = n // spd if spd > 0 else n
 

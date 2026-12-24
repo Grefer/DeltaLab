@@ -9,6 +9,7 @@
 4. run_multi 多路径间 MC 采样独立（P0-1 回归测试）。
 5. get_greeks 使用 CRN：bump 之间共享 mc_seed（P1-1 回归测试）。
 6. step_forward 记进 sr 的是当天收盘价，不是前一天的。
+7. 日内行情的敲出只看观察日收盘那根 bar。
 
 所有测试都只用合成数据 / 解析解，不依赖 Wind 终端。
 """
@@ -18,6 +19,7 @@ import os
 import sys
 
 import numpy as np
+import pandas as pd
 import pytest
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -993,3 +995,139 @@ def test_hand_calculated_values_after_stepping(make, closes, want):
         make(), np.array([entry, *closes], dtype=float), multiplier=0,
         evaluation_days=len(closes)).run()
     assert result["opt_value"][-1] == pytest.approx(want, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 10) 日内行情的敲出：只看观察日收盘那根 bar
+# ---------------------------------------------------------------------------
+#
+# 真实日内行情每日根数不固定，第 0 根还可能是建仓日的第一根。此前按
+# 「观察日 × 每日根数」数下标，取到的是次日第一根：该敲出的漏掉，不该敲出的
+# 误判。下面一律拿同一段行情的逐日收盘价当对照。
+
+_KO_DAYS = 8
+_DAY_SESSION = ("10:30", "11:30", "14:00", "15:00")
+# 夜盘算下一个交易日，日期写前一天
+_NIGHT_SESSION = ("21:00", "23:00", "10:30", "15:00")
+
+
+class _KnockoutOnlySnowball(Option_SNB):
+    """只测敲出落在哪根 bar，定价换成常数，省掉蒙特卡洛。"""
+
+    def get_price(self):
+        return 1.0
+
+    def get_greeks(self):
+        return (0.0,) * 5
+
+
+def _knockout_snowball(cp):
+    return _KnockoutOnlySnowball(
+        "Opt_Snowball", s00=100.0, s0=100.0, K=100.0, KI=100.0 + 20 * cp,
+        KO=100.0 - 2 * cp, T=_KO_DAYS, sigma=0.2, coupon=0.12, coupon_ko=0.12,
+        margin=0.0, act=1, cp=cp, r=0.0, q=0.0, sr=[], ko_observ=[2, 4, 6, 8],
+        nPath=100, margin_call=True)
+
+
+def _intraday_series(rng, session, from_open):
+    """随机日内行情，个别日子缺 bar；返回 (行情, 逐日收盘价, 逐日收盘下标)。"""
+    days = pd.bdate_range("2024-01-02", periods=_KO_DAYS + 1)
+    stamps, prices, closes, close_bars = [], [], [], []
+    if not from_open:
+        # 策略优选的分段从前一日收盘那一根起算
+        stamps.append(pd.Timestamp(f"{days[0].date()} 15:00"))
+        prices.append(100.0)
+    for i in range(1, _KO_DAYS + 1):
+        # 第 2～5 天随机缺 bar，收盘那根也可能缺，但日盘至少留一根；其余日子
+        # 完整，留够判断正常收盘时刻的样本
+        kept = [clock for clock in session
+                if not 2 <= i <= 5 or rng.random() > 0.3]
+        if not any(clock < "18:00" for clock in kept):
+            kept.append(session[-1])
+        for clock in kept:
+            day = days[i - 1] if clock > "18:00" else days[i]
+            stamps.append(pd.Timestamp(f"{day.date()} {clock}"))
+            prices.append(100.0 if not prices
+                          else 100.0 + float(rng.normal(0.0, 3.0)))
+        closes.append(prices[-1])
+        close_bars.append(len(prices) - 1)
+    return (pd.Series(prices, index=pd.DatetimeIndex(stamps)),
+            closes, close_bars)
+
+
+@pytest.mark.parametrize("cp", [-1, 1])
+@pytest.mark.parametrize("session", [_DAY_SESSION, _NIGHT_SESSION],
+                         ids=["day-session", "night-session"])
+@pytest.mark.parametrize("from_open", [True, False],
+                         ids=["from-first-bar", "from-previous-close"])
+def test_intraday_knockout_uses_the_close_of_the_observation_day(
+        from_open, session, cp):
+    """日内行情在哪天敲出、按几天票息结算，要和只看逐日收盘价时一样。"""
+    knocked_out = 0
+    for seed in range(30):
+        series, closes, close_bars = _intraday_series(
+            np.random.default_rng(seed), session, from_open)
+        intraday = HedgeBacktest(
+            _knockout_snowball(cp), series, steps_per_day=4,
+            multiplier=0).run()
+        daily = HedgeBacktest(
+            _knockout_snowball(cp), np.array([100.0, *closes]),
+            multiplier=0).run()
+
+        for key in ("knocked_out", "ko_day", "ko_settle", "n_days"):
+            assert intraday[key] == daily[key], f"seed={seed} {key}"
+        last_bar = close_bars[daily["n_days"] - 1]
+        assert len(intraday["prices"]) == last_bar + 1, f"seed={seed}"
+        knocked_out += daily["knocked_out"]
+    # 敲出和没敲出的路径都要有，否则这条测试拦不住东西
+    assert 5 <= knocked_out <= 25
+
+
+def test_simulated_intraday_knockout_still_counts_fixed_steps():
+    """模拟路径没有时间戳，第 0 点是建仓价，之后每日恰好 4 根，取第 4k 点。"""
+    for seed in range(30):
+        prices = 100.0 + np.random.default_rng(seed).normal(
+            0.0, 3.0, 4 * _KO_DAYS + 1)
+        prices[0] = 100.0
+        intraday = HedgeBacktest(
+            _knockout_snowball(-1), prices, steps_per_day=4,
+            multiplier=0).run()
+        daily = HedgeBacktest(
+            _knockout_snowball(-1), prices[::4], multiplier=0).run()
+        for key in ("knocked_out", "ko_day", "ko_settle", "n_days"):
+            assert intraday[key] == daily[key], f"seed={seed} {key}"
+        assert len(intraday["prices"]) == 4 * daily["n_days"] + 1
+
+
+@pytest.mark.parametrize(("close_3", "open_4", "ko_day"), [
+    pytest.param(105.0, 102.0, 3, id="close-above-knocks-out"),
+    pytest.param(102.0, 105.0, None, id="next-open-above-does-not"),
+])
+def test_csv_intraday_knockout_ignores_the_next_open(
+        tmp_path, close_3, open_4, ko_day):
+    """手算例子：敲出价 103，第 3 日收盘说了算，第 4 日第一根不参与。"""
+    rows = [
+        (f"{day.date()} {clock}",
+         close_3 if (i, clock) == (3, "15:00")
+         else open_4 if (i, clock) == (4, "10:30") else 100.0)
+        for i, day in enumerate(pd.bdate_range("2024-01-02", periods=7), 1)
+        for clock in _DAY_SESSION
+    ]
+    path = tmp_path / "intraday.csv"
+    pd.DataFrame(rows, columns=["date", "close"]).to_csv(path, index=False)
+    option = Option_SNB(
+        "Opt_Snowball", s00=100.0, s0=100.0, K=100.0, KI=75.0, KO=103.0,
+        T=6, sigma=0.2, coupon=0.12, coupon_ko=0.12, margin=0.0, act=1,
+        cp=-1, sr=[], ko_observ=[3, 6], margin_call=True, r=0.0, q=0.0,
+        nPath=200)
+
+    result = HedgeBacktest.from_csv(option, str(path), multiplier=0).run()
+
+    assert result["steps_per_day"] == 4
+    assert result["ko_day"] == ko_day
+    if ko_day is None:
+        assert result["terminal_mode"] == "expiry"
+    else:
+        assert result["timestamps"][-1] == pd.Timestamp("2024-01-04 15:00")
+        assert result["opt_value"][-1] == pytest.approx(
+            100.0 * 0.12 * 3 / ANNUAL_DAYS)
