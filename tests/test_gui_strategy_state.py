@@ -363,6 +363,74 @@ def test_vol_chart_drops_the_realized_normal_curve_when_returns_are_constant():
         app.destroy()
 
 
+def _run_snowball_knocked_out_on_day_3(app, source, dates, prices, tmp_path,
+                                       monkeypatch):
+    """填表跑一次 6 日雪球，第 3 个交易日收盘敲出，后面 3 天行情用不到。"""
+    app._class_var.set("雪球期权 (Snowball)")
+    app._on_option_class_change(None)
+    for field, value in {
+            "T": 6, "first_obs_d": 3, "obs_period_d": 3,
+            "KO": 103, "nPath": 200}.items():
+        app._param_entries[field][0].set(str(value))
+    app._source_var.set(source)
+    if source == "csv":
+        path = tmp_path / "snowball.csv"
+        pd.DataFrame({"date": dates, "close": prices}).to_csv(
+            path, index=False)
+        app._csv_path_var.set(str(path))
+    else:
+        monkeypatch.setattr(
+            "pricing.wind_data.get_close_prices",
+            lambda *_args, **_kwargs: pd.Series(prices, index=dates))
+        app._wind_code_var.set("000905.SH")
+        app._wind_auto_start_var.set(False)
+        app._wind_start_var.set(str(dates[0].date()))
+        app._wind_end_var.set(str(dates[-1].date()))
+    backtest = app._build_backtest(app._collect_gui_state())
+    backtest.run()
+    return backtest
+
+
+@pytest.mark.parametrize("source", ["csv", "wind"])
+def test_results_page_charts_stop_on_the_knockout_day(
+        source, tmp_path, monkeypatch):
+    """提前敲出时，两张图的日期轴要停在敲出日。
+
+    行情日期按评估窗口定长，run() 的结果却只到敲出日。直接拿整段日期当横轴，
+    两边长度对不上，matplotlib 抛错，整页结果都出不来。
+    """
+    dates = pd.bdate_range("2024-01-02", periods=7)
+    prices = [100.0, 101.0, 102.0, 104.0, 105.0, 106.0, 107.0]
+    knockout_date = dates[3]
+
+    app = _fresh_app()
+    try:
+        backtest = _run_snowball_knocked_out_on_day_3(
+            app, source, dates, prices, tmp_path, monkeypatch)
+        assert backtest._results["ko_day"] == 3
+        # 前提：日期确实比结果长，否则这条测试什么都没守住。
+        assert len(backtest._wind_meta["dates"]) == 7
+
+        app._show_results(backtest)
+        app.update_idletasks()
+
+        # 对冲图表 6 张都按日期画；波动率页第 4 张是收益率分布，横轴不是日期。
+        for figure, dated_axes in ((app._chart_figure, 6),
+                                   (app._vol_figure, 3)):
+            for ax in figure.get_axes()[:dated_axes]:
+                label = ax.get_title()
+                assert ax.get_xlabel() == "日期", label
+                # axhline 也在 get_lines() 里，只有两个点，剔掉。
+                curves = [line.get_xdata() for line in ax.get_lines()
+                          if len(line.get_xdata()) > 2]
+                assert curves, label
+                for x in curves:
+                    assert len(x) == 4, label
+                    assert pd.Timestamp(x[-1]) == knockout_date, label
+    finally:
+        app.destroy()
+
+
 def test_degenerate_multi_path_stats_still_render_the_distribution_tab():
     """真实控件树上跑一遍：全等 PnL 不再让分布页（进而整页结果）崩掉。"""
     import tkinter as tk

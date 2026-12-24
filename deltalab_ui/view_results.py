@@ -354,7 +354,8 @@ class ResultsMixin:
 
         # 判断是否有日期索引
         if hasattr(bt, '_wind_meta') and bt._wind_meta is not None:
-            days = bt._wind_meta['dates']
+            # 日期按评估窗口定长；提前敲出时结果只到敲出日，按结果长度截取
+            days = bt._wind_meta['dates'][:n]
             x_label = '日期'
         else:
             days = np.arange(n)
@@ -453,7 +454,8 @@ class ResultsMixin:
         n = len(r['prices'])
 
         if hasattr(bt, '_wind_meta') and bt._wind_meta is not None:
-            days = bt._wind_meta['dates']
+            # 同 _show_chart：提前敲出时日期比结果长
+            days = bt._wind_meta['dates'][:n]
             x_label = '日期'
         else:
             days = np.arange(n)
