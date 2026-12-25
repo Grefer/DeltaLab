@@ -3381,16 +3381,20 @@ def _retain_snowball(app, source, path, tmp_path, monkeypatch, *, spd="1"):
     return backtest
 
 
-def _load_detail(app, monkeypatch):
-    """右键「加载明细」，返回 (加载出来的回测对象, 弹出的错误文字)。"""
-    errors = []
+def _load_detail(app, monkeypatch, result_id="result-0001"):
+    """右键「加载明细」，返回 (页面上渲染的回测对象, 弹出的错误文字)。"""
+    errors, shown = [], []
     monkeypatch.setattr(
         snapshot_store.messagebox, "showerror",
         lambda _title, message, **_kwargs: errors.append(message))
-    app._focused_saved_backtest_id = lambda: "result-0001"
-    app._latest_backtest = None
-    app._load_saved_snapshot_detail()
-    return app._latest_backtest, errors
+    app._focused_saved_backtest_id = lambda: result_id
+    render = app._show_results
+    app._show_results = lambda bt, *args: (shown.append(bt), render(bt, *args))
+    try:
+        app._load_saved_snapshot_detail()
+    finally:
+        del app._show_results
+    return (shown[0] if shown else None), errors
 
 
 def _assert_same_bars(loaded, original):
@@ -3533,6 +3537,110 @@ def test_wrongly_knocked_out_old_result_asks_for_a_rerun(
         assert "\n" not in errors[0]
         # 没有结论的重算结果不能进缓存，否则下次就当成正常明细读回来了。
         assert history_bar_cache.load_recipe(snapshot.replay) is None
+    finally:
+        app.destroy()
+
+
+def _run_from_the_form(app, strike):
+    """照界面的任务流程跑完一次回测，不保留；按钮状态由任务收尾时刷新。"""
+    app._param_entries["K"][0].set(str(strike))
+    state = app._collect_gui_state()
+    backtest = app._build_backtest(state)
+    assert app._begin_job("backtest", "回测中")
+    backtest.run()
+    app._deliver_backtest_result(backtest, None, state)
+    return backtest
+
+
+def _can_retain(app):
+    return str(app._retain_btn.cget("state")) == "normal"
+
+
+@pytest.mark.parametrize("retained_then_deleted", [False, True],
+                         ids=["新结果没有保留", "新结果保留后又删掉"])
+def test_loaded_detail_cannot_be_retained_under_another_runs_parameters(
+        retained_then_deleted, monkeypatch):
+    """加载明细之后，「保留」不能把旧结果的盈亏存到上一次运行的参数名下。
+
+    加载曾经只换了回测对象，没有换对应的参数。页面上是行权价 110 的结果，存
+    进结果池的却写着行权价 95。
+    """
+    app = _persisted_app()
+    try:
+        _run_from_the_form(app, 110)
+        BacktestApp._store_current_backtest(app, "行权价 110")
+        _run_from_the_form(app, 95)
+        assert _can_retain(app)
+        if retained_then_deleted:
+            BacktestApp._store_current_backtest(app, "行权价 95")
+
+        loaded, errors = _load_detail(app, monkeypatch)
+        assert not errors
+        assert loaded.option_init.K == 110
+        status = app._status_var.get()
+        if retained_then_deleted:
+            BacktestApp._delete_saved_backtest(app, "result-0002")
+
+        # 页面上是池里已有的结果，没有什么可以再保留。
+        assert not _can_retain(app)
+        with pytest.raises(ValueError, match="没有可保留"):
+            BacktestApp._store_current_backtest(app, "张冠李戴")
+        assert list(app._saved_backtests) == ["result-0001"]
+
+        # 没有保留的那次被替换掉了，状态栏要说明；保留过的不用提。
+        assert ("之前那次回测没有保留" in status) is not retained_then_deleted
+
+        # 接着再跑一次，照常能保留，参数与盈亏是同一次的。
+        backtest = _run_from_the_form(app, 95)
+        assert _can_retain(app)
+        snapshot = BacktestApp._store_current_backtest(app, "行权价 95 重跑")
+        assert snapshot.replay["params"]["K"] == 95
+        assert snapshot.summary_row["total_net_pnl"] == pytest.approx(
+            backtest._results["total_pnl"])
+    finally:
+        app.destroy()
+
+
+def test_loading_the_current_result_keeps_it_retainable_after_deletion(
+        monkeypatch):
+    """加载的就是刚保留的那一条时，参数本来就对得上，删掉后仍可重新保留。"""
+    app = _persisted_app()
+    try:
+        backtest = _run_from_the_form(app, 95)
+        BacktestApp._store_current_backtest(app, "行权价 95")
+        _loaded, errors = _load_detail(app, monkeypatch)
+        assert not errors
+        assert not _can_retain(app)
+
+        BacktestApp._delete_saved_backtest(app, "result-0001")
+        assert _can_retain(app)
+        snapshot = BacktestApp._store_current_backtest(app, "重新保留")
+        assert snapshot.replay["params"]["K"] == 95
+        assert snapshot.summary_row["total_net_pnl"] == pytest.approx(
+            backtest._results["total_pnl"])
+    finally:
+        app.destroy()
+
+
+def test_failed_load_leaves_the_unretained_run_on_screen_and_retainable(
+        monkeypatch):
+    """加载失败时什么都没换：页面还是原来那次回测，之后照样可以保留。"""
+    app = _persisted_app()
+    try:
+        _run_from_the_form(app, 110)
+        BacktestApp._store_current_backtest(app, "行权价 110")
+        app._saved_backtests["result-0001"].replay = {}
+        backtest = _run_from_the_form(app, 95)
+
+        loaded, errors = _load_detail(app, monkeypatch)
+
+        assert loaded is None
+        assert len(errors) == 1
+        assert _can_retain(app)
+        snapshot = BacktestApp._store_current_backtest(app, "行权价 95")
+        assert snapshot.replay["params"]["K"] == 95
+        assert snapshot.summary_row["total_net_pnl"] == pytest.approx(
+            backtest._results["total_pnl"])
     finally:
         app.destroy()
 

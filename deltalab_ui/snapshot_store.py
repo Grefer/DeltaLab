@@ -470,17 +470,31 @@ class SnapshotStoreMixin:
         except Exception as exc:                              # noqa: BLE001
             messagebox.showerror("加载明细失败", str(exc))
             return
-        self._latest_backtest = bt
         self._show_results(bt)
+        displaced_note = ""
+        if result_id != self._latest_retained_result_id:
+            # 页面换成了池里已有的另一条结果，之前那次回测不再是「当前结果」。
+            # 回测对象和参数要一起清掉：只换前者，「保留」就会把这条的盈亏存
+            # 到上一次运行的参数名下。
+            if (self._latest_backtest is not None
+                    and self._latest_retained_result_id is None):
+                displaced_note = (
+                    "  |  之前那次回测没有保留，已被替换，要保留请重新运行")
+            self._latest_backtest = None
+            self._latest_backtest_state = None
+            self._latest_retained_result_id = None
+            self._sync_retain_button_state()
         if recomputed:
             # 菜单项叫「加载明细」，正常就该是秒开的读盘。走到重算说明保存
             # 的明细不在了，得说一声，否则用户只感觉「怎么卡了一下」。
             self._set_status(
-                f"已保存的明细不存在，已按配方重新计算并补存：{snapshot.name}")
+                f"已保存的明细不存在，已按配方重新计算并补存：{snapshot.name}"
+                f"{displaced_note}")
         else:
             self._set_status(
                 f"已加载『{snapshot.name}』的明细  |  "
-                "回测摘要 / 对冲图表 / 每日明细 / 波动率分析均为该次结果")
+                "回测摘要 / 对冲图表 / 每日明细 / 波动率分析均为该次结果"
+                f"{displaced_note}")
 
     @staticmethod
     def _saved_snapshot_strategy_type(snapshot):
