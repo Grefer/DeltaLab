@@ -46,7 +46,7 @@
 | 库 | 触发条件 | 不装时的影响 |
 |---|---|---|
 | `WindPy` | 在「数据来源」选 `Wind` | 选 Wind 模式运行时会抛 `ImportError`（提示见 [`pricing/wind_data.py`](../pricing/wind_data.py) 的 `_ensure_wind`），需安装 Wind 终端 + Python 插件，并已登录。免安装版不内置 WindPy，靠运行时扫描本机 Wind 安装，见下方[发布包怎么连上 Wind](#发布包怎么连上-wind) |
-| `akshare` | 交易日历 `data/tradingday.csv` 缺失或不够新 | 沿用仓库预置的日历文件（已覆盖至 2026 年底）并告警。仅当到期日超出文件范围又无法联网时才会影响倒推与雪球观察日换算 |
+| `akshare` | 交易日历 `data/tradingday.csv` 缺失或不够新 | 改用 Wind 更新；两者都不行就报错，并写明该把日历存到哪里。预置的日历覆盖至 2027 年底，在此之前用不到 |
 | `Pillow` (`PIL`) | 跑 `tools/make_icon.py` / `make_banner.py` / `make_workflow.py` | 不影响 GUI 运行，只是无法重新生成图标、banner 与工作流示意图 |
 
 CSV 与模拟模式无 Wind 依赖，可在普通环境下完整使用。交易日历解析顺序是
@@ -126,7 +126,7 @@ python tools/make_workflow.py  # 生成 assets/workflow.png (工作流示意图)
 
 | 内容 | 开发态 | 冻结包 | 能否随便删 |
 |---|---|---|---|
-| 交易日历 | `data/tradingday.csv` | 随包分发 | 可，缺失时按 [§1.3](#13-可选依赖) 的顺序重新获取 |
+| 交易日历 | `data/tradingday.csv` | 随包分发；更新过的存在 `~/.deltalab/data/tradingday.csv`，两份里用覆盖更晚的 | 可，缺失时按 [§1.3](#13-可选依赖) 的顺序重新获取 |
 | Wind 行情缓存 | `data/cache/` | `~/.deltalab/cache/` | 可，删了从 Wind 重拉 |
 | 分段 bar 级明细缓存 | `data/cache/history_bars/` | `~/.deltalab/cache/history_bars/` | 可，删了下次「加载明细」按配方重算并补存 |
 | 回测结果池 | `data/backtest_pool/` | `~/.deltalab/pool/` | **不可**，是用户产出（见 [§7.12](#712-已保留结果存在哪里怎么清理)） |
@@ -465,9 +465,9 @@ date,open,high,low,close,volume
 
 日期口径与策略优选同向：截止日往前推，而不是建仓日往后补。倒推走
 `pricing.trade_calendar`（本地 `data/tradingday.csv` 离线优先），因此两端都落在
-真实交易日上；日历没覆盖到截止日时直接报错，而不是拿旧日历末尾当锚点。默认截止
-日不含当天：盘中拉行情会让最后一个交易日组只有半天 bar，分钟粒度的策略会被判成
-盘中残段而拒绝运行。
+真实交易日上。日历没覆盖到截止日时，点「运行回测」会先联网更新一次再继续，更新
+不了才报错，不会拿旧日历末尾当锚点。默认截止日不含当天：盘中拉行情会让最后一个
+交易日组只有半天 bar，分钟粒度的策略会被判成盘中残段而拒绝运行。
 
 两个日期框就是本次真实取数区间，界面不另设「实际区间」说明，因此两格都必须是
 实际口径：倒推结果实时回填建仓日框（改截止日或期权期限都会跟着变），截止日填成

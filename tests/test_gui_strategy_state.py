@@ -12,7 +12,7 @@ import pytest
 
 import gui_app
 import history_selection
-from deltalab_ui import runner
+from deltalab_ui import runner, wind_resolve
 from pricing.hedge_analysis import (
     SelectionCancelled,
     _aggregate_result_by_day as _agg_daily_frame)
@@ -32,6 +32,7 @@ from pricing import (
     Option_Vanilla,
     StrategyCase,
 )
+from pricing import trade_calendar
 from pricing.constants import ANNUAL_DAYS
 from pricing.hedge_backtest import BAND_DISPLAY_TOLERANCE
 
@@ -4857,6 +4858,118 @@ def test_live_wind_date_controls_default_to_backdated_entry_from_latest_close():
         assert not hasattr(app, "_wind_date_hint_var")
     finally:
         app.destroy()
+
+
+@pytest.fixture
+def wind_app_with_outdated_calendar(monkeypatch):
+    """真实界面停在 Wind 来源，内存里的日历只到 30 天前。
+
+    返回 ``(app, 完整日历, 弹出的错误文字)``。后台线程与 ``after`` 回调改为就地
+    执行：测试里没有主循环，而 ``update()`` 会挂死。
+    """
+    import tkinter as tk
+    try:
+        probe = tk.Tk()
+    except tk.TclError:
+        pytest.skip("无可用显示环境")
+    probe.destroy()
+
+    full = BacktestApp._trading_calendar_days()
+    cut = datetime.date.today() - datetime.timedelta(days=30)
+    monkeypatch.setattr(
+        wind_resolve, "_LOCAL_TRADING_CALENDAR",
+        ("ok", [day for day in full if day < cut]))
+
+    class _InlineThread:
+        def __init__(self, *, target, args=(), daemon=None):
+            self._run = lambda: target(*args)
+
+        def start(self):
+            self._run()
+
+    monkeypatch.setattr(runner.threading, "Thread", _InlineThread)
+    errors = []
+    monkeypatch.setattr(
+        runner.messagebox, "showerror",
+        lambda _title, message, **_kwargs: errors.append(message))
+    app = gui_app.BacktestApp()
+    app.withdraw()
+    app.after = lambda _ms, callback, *args: callback(*args)
+    app._source_var.set("wind")
+    app._toggle_source()
+    yield app, full, errors
+    app.destroy()
+
+
+@pytest.mark.parametrize(
+    ("start", "worker"),
+    [("_run_backtest", "_backtest_worker"),
+     ("_plot_structure", "_structure_worker")],
+    ids=["运行回测", "结构分析"])
+def test_outdated_calendar_is_refreshed_and_the_task_goes_on(
+        start, worker, wind_app_with_outdated_calendar, monkeypatch):
+    """日历过期时先联网更新一次，更新好了接着跑，不用用户再点一次。"""
+    app, full, errors = wind_app_with_outdated_calendar
+    downloads, started = [], []
+
+    def _download(start=None, end=None):
+        downloads.append(end)
+        return np.array(full, dtype="datetime64[D]")
+
+    monkeypatch.setattr(trade_calendar, "load_calendar", _download)
+    setattr(app, worker, lambda state, *_args: started.append(state))
+
+    getattr(app, start)()
+
+    assert errors == []
+    assert downloads == [datetime.date.today()]
+    assert len(started) == 1
+    state = started[0]
+    asof = datetime.date.fromisoformat(state["wind_end"])
+    maturity_days = BacktestApp._maturity_days_from_params(state["params"])
+    assert asof == max(day for day in full if day < datetime.date.today())
+    assert state["wind_start"] == full[
+        full.index(asof) - maturity_days].isoformat()
+    # 置灰的建仓日框也要换成倒推结果，不能还停在占位日期上。
+    assert app._wind_start_var.get() == state["wind_start"]
+
+
+def test_failed_calendar_refresh_names_the_file_to_replace(
+        wind_app_with_outdated_calendar, monkeypatch):
+    """更新不了才报错，并说清该把日历放到哪里；按钮要恢复可用。"""
+    app, _full, errors = wind_app_with_outdated_calendar
+    started = []
+
+    def _offline(start=None, end=None):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(trade_calendar, "load_calendar", _offline)
+    app._backtest_worker = started.append
+
+    app._run_backtest()
+
+    assert started == []
+    assert len(errors) == 1
+    assert "交易日历未覆盖数据截止日" in errors[0]
+    assert trade_calendar._write_path() in errors[0]
+    assert app._active_job is None
+    assert str(app._run_btn.cget("state")) == "normal"
+
+
+def test_wind_date_hints_never_go_online(
+        wind_app_with_outdated_calendar, monkeypatch):
+    """日期提示每次击键都会倒推，日历过期时也只能读缓存，不能联网。"""
+    app, _full, errors = wind_app_with_outdated_calendar
+    downloads = []
+    monkeypatch.setattr(
+        trade_calendar, "load_calendar",
+        lambda start=None, end=None: downloads.append(end))
+
+    app._wind_end_var.set(datetime.date.today().isoformat())
+    app._commit_wind_asof()
+
+    assert downloads == []
+    assert errors == []
 
 
 def _history_scoring_note_context(*, relative_windows, paired):

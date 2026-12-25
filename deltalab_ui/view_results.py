@@ -34,7 +34,7 @@ from pricing import HedgeBandStrategy, format_band_value
 from pricing.constants import ANNUAL_DAYS
 from pricing.hedge_backtest import histogram_bin_edges, padded_histogram_range
 
-from deltalab_ui import formatting
+from deltalab_ui import formatting, wind_resolve
 from deltalab_ui.constants import SUBTYPE_DISPLAY
 from deltalab_ui.structure_docs import STRUCTURE_DOCS
 
@@ -856,6 +856,9 @@ class ResultsMixin:
     def _plot_structure(self):
         try:
             gui_state = self._collect_gui_state()
+        except wind_resolve.CalendarNeedsRefresh as exc:
+            self._refresh_calendar_then(self._plot_structure, exc)
+            return
         except Exception as e:
             messagebox.showerror("参数错误", str(e))
             return

@@ -55,6 +55,8 @@ class RunnerMixin:
             self._prepare_active_strategy_inputs()
             gui_state = self._collect_gui_state()
             self._validate_fixed_time_source_state(gui_state)
+        except wind_resolve.CalendarNeedsRefresh as exc:
+            return self._refresh_calendar_then(self._run_backtest, exc)
         except Exception as e:
             messagebox.showerror("参数错误", str(e))
             return False
@@ -65,6 +67,37 @@ class RunnerMixin:
         self._progress.start(15)
         threading.Thread(target=self._backtest_worker, args=(gui_state,),
                          daemon=True).start()
+        return True
+
+    def _refresh_calendar_then(self, retry, reason):
+        """日历没覆盖到数据截止日：后台联网更新一次，成功就接着做 ``retry``。"""
+        if not self._begin_job("calendar", "交易日历不够新，正在联网更新…"):
+            return False
+        self._progress.pack(fill="x", pady=(6, 0))
+        self._progress.start(15)
+
+        def _finish(success):
+            self._finish_job(
+                "calendar", success=success,
+                success_text="交易日历已更新",
+                failure_text="交易日历更新失败  |  请查看错误信息")
+            if not success:
+                messagebox.showerror(
+                    "参数错误", f"联网更新交易日历没有成功。\n\n{reason}")
+                return
+            self._sync_wind_entry_date()
+            retry()
+
+        def _work():
+            try:
+                wind_resolve.refresh_trading_calendar()
+                success = True
+            except Exception as exc:                       # noqa: BLE001
+                _log.warning("交易日历更新失败：%s", exc)
+                success = False
+            self.after(0, lambda: _finish(success))
+
+        threading.Thread(target=_work, daemon=True).start()
         return True
 
     def _run_history_recommendation(self):

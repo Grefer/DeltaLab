@@ -8,15 +8,17 @@
     3) WindPy —— 最后兜底
 成功联网获取后会回写本地文件，之后即可纯离线使用。
 
-仓库已预置 data/tradingday.csv（覆盖至 2026 年底）。到期日超出文件范围且联网
-刷新失败时**直接报错**，不再沿用覆盖不足的旧文件——旧行为（对齐原 MATLAB 的
-“tradingday 需要更新”）会返回一个被悄悄截断的区间，而它依赖的那句
-``warnings.warn`` 在冻结包里是个 no-op（console=False → sys.stderr is None）。
+仓库已预置 data/tradingday.csv（覆盖至 2027 年底；交易所每年 12 月公布次年休市
+安排，公布后补一年）。到期日超出文件范围且联网刷新失败时**直接报错**，不再沿用
+覆盖不足的旧文件——旧行为（对齐原 MATLAB 的“tradingday 需要更新”）会返回一个
+被悄悄截断的区间，而它依赖的那句 ``warnings.warn`` 在冻结包里是个 no-op
+（console=False → sys.stderr is None）。
 
 刷新结果的回写目标：开发态是仓库内 data/tradingday.csv，冻结后是
-~/.deltalab/data/tradingday.csv（.app 包只读）。读取时可写副本优先于随包那份。
+~/.deltalab/data/tradingday.csv（.app 包只读）。两份都在时用覆盖更晚的那份。
 """
 
+import datetime
 import logging
 import os
 import sys
@@ -28,6 +30,9 @@ import numpy as np
 # 按名字取子 logger，不 import 根层的 deltalab_log（见 wind_data 里同样的说明）。
 _log = logging.getLogger("deltalab.trade_calendar")
 import pandas as pd
+
+# 上交所首个交易日。本地没有日历文件时 Wind 从这天取起，得到的才是完整日历。
+_FIRST_TRADE_DAY = "1990-12-19"
 
 _CACHE = None  # 进程内缓存：升序 datetime64[D] 数组
 # 定价路径上会读它（Option_SNB 解析敲出观察日），而策略优选现在会并行跑
@@ -67,7 +72,7 @@ def _write_path():
 
 
 def _cache_paths():
-    """读取顺序：刷新过的可写副本优先，再退回随包发布的那一份。"""
+    """日历可能在的位置：刷新过的可写副本排在前面，随包发布的那份在后。"""
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(here)
     paths = [
@@ -80,13 +85,19 @@ def _cache_paths():
 
 
 def _read_local():
+    """返回覆盖最晚的那份本地日历；一样新时用排在前面的可写副本。
+
+    不能见到可写副本就用：装了新版之后，随包的日历可能比它多一年。
+    """
+    newest = None
     for p in _cache_paths():
         if os.path.exists(p):
             ser = pd.read_csv(p).iloc[:, 0].astype(str)
             arr = _to_dt64(ser)
             arr.sort()
-            return arr
-    return None
+            if arr.size and (newest is None or arr[-1] > newest[-1]):
+                newest = arr
+    return newest
 
 
 def _write_local(arr):
@@ -104,15 +115,24 @@ def _fetch_akshare():
     return arr
 
 
-def _fetch_wind(start, end):
+def _fetch_wind(local, end):
+    """用 Wind 把本地日历接到 ``end`` 那年年底，返回完整日历。
+
+    Wind 只返回所问区间内的交易日，所以只问本地缺的那一段再接回去；直接把
+    返回值当日历写盘，1990 年以来的历史就全丢了。
+    """
     try:
         from . import wind_data
     except ImportError:
         import wind_data
-    dates = wind_data.get_trade_dates(start, end)
+    if local is None or not local.size:
+        local = _to_dt64([_FIRST_TRADE_DAY])
+    last = _norm(datetime.date.today() if end is None else end)
+    dates = wind_data.get_trade_dates(
+        str(local[-1]), f"{str(last)[:4]}-12-31")
     arr = _to_dt64(dates)
     arr.sort()
-    return arr
+    return np.concatenate([local[:-1], arr])
 
 
 def _covers(arr, start, end):
@@ -147,19 +167,29 @@ def _load_calendar_locked(start, end):
         _CACHE = local
         return local
 
-    # 本地缺失或范围不足 —— 尝试联网刷新（akshare 优先，Wind 兜底）
+    # 本地缺失或范围不足 —— 尝试联网刷新（akshare 优先，Wind 兜底）。抓回来仍然
+    # 不够的不算数：既不能返回一段短的，也不能拿去覆盖本地文件。
     fetched = None
-    for fetch in (_fetch_akshare, lambda: _fetch_wind(start, end)):
+    # 往后年份的休市安排可能还没公布，Wind 给出的日子不一定准：本次照用，但
+    # 不写进文件，免得以后被当成确定的日历。
+    this_year_end = _norm(f"{datetime.date.today().year}-12-31")
+    wind_is_final = end is None or _norm(end) <= this_year_end
+    for name, fetch, save in (
+            ("akshare", _fetch_akshare, True),
+            ("Wind", lambda: _fetch_wind(local, end), wind_is_final)):
         try:
-            fetched = fetch()
-            if _covers(fetched, start, end):
-                break
-        except Exception:
-            fetched = None
+            candidate = fetch()
+        except Exception as exc:
+            _log.warning("用 %s 刷新交易日历失败：%s", name, exc)
+            continue
+        if _covers(candidate, start, end):
+            fetched = candidate
+            break
 
-    if fetched is not None and fetched.size:
+    if fetched is not None:
         try:
-            _write_local(fetched)
+            if save:
+                _write_local(fetched)
         except OSError as exc:
             # 抓到了就是抓到了。回写只为下次能离线用，写不进去（只读的 .app、
             # 磁盘满、权限不对）没有任何理由把这次成功的刷新一起作废——此前

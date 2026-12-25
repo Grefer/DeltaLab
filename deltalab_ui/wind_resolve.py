@@ -16,7 +16,7 @@ import datetime
 import numpy as np
 
 import history_selection
-from pricing import FixedTimeStrategy
+from pricing import FixedTimeStrategy, trade_calendar
 from pricing.constants import ANNUAL_DAYS
 
 from deltalab_ui.constants import (
@@ -45,13 +45,23 @@ def _local_trading_calendar():
     global _LOCAL_TRADING_CALENDAR
     if _LOCAL_TRADING_CALENDAR is None:
         try:
-            from pricing.trade_calendar import load_calendar
-            days = load_calendar().astype("datetime64[D]").astype(object)
-            _LOCAL_TRADING_CALENDAR = ("ok", list(days))
+            days = trade_calendar.load_calendar()
+            _LOCAL_TRADING_CALENDAR = ("ok", list(days.astype(object)))
         except Exception as exc:      # 缺日历文件且联网刷新也失败
             _LOCAL_TRADING_CALENDAR = (
                 "error", str(exc) or exc.__class__.__name__)
     return _LOCAL_TRADING_CALENDAR
+
+
+def refresh_trading_calendar():
+    """把交易日历更新到今天，本进程随后的倒推都用新的；更新不了就抛异常。
+
+    先重读本地文件（用户可能刚换过），仍不够新才联网，所以只能在后台线程里、
+    由启动任务触发。日期提示每次击键都会倒推，那条路只读上面的缓存。
+    """
+    global _LOCAL_TRADING_CALENDAR
+    days = trade_calendar.load_calendar(end=datetime.date.today())
+    _LOCAL_TRADING_CALENDAR = ("ok", list(days.astype(object)))
 
 
 def parse_wind_date(value, label):
@@ -147,9 +157,15 @@ def calendar_span_for_trading_days(trading_days):
     return int(np.ceil(days * 365.0 / ANNUAL_DAYS)) + _WIND_DATE_BUFFER_DAYS
 
 
+# 免安装包和源码运行读的不是同一个文件，路径由 trade_calendar 给出。
 _CALENDAR_FIX_HINT = (
-    "请更新 data/tradingday.csv，或取消勾选「按数据截止日倒推」"
-    "后手工指定建仓日。")
+    "请检查网络和 Wind 登录后重试，或把更新过的日历存为 "
+    f"{trade_calendar._write_path()}；"
+    "也可以取消勾选「按数据截止日倒推」，手工指定建仓日。")
+
+
+class CalendarNeedsRefresh(ValueError):
+    """日历读不出来，或没覆盖到数据截止日；更新日历之后可以重试。"""
 
 
 def trading_calendar_days(*, required=True):
@@ -158,7 +174,7 @@ def trading_calendar_days(*, required=True):
     if status == "ok":
         return payload
     if required:
-        raise ValueError(
+        raise CalendarNeedsRefresh(
             f"无法读取交易日历（{payload}），不能把数据截止日倒推成"
             f"建仓日。{_CALENDAR_FIX_HINT}")
     return None
@@ -189,7 +205,8 @@ def entry_date_from_asof(asof, maturity_days):
     """
     days = trading_calendar_days()
     if asof < days[0] or asof > days[-1]:
-        raise ValueError(
+        error = CalendarNeedsRefresh if asof > days[-1] else ValueError
+        raise error(
             f"交易日历未覆盖数据截止日 {asof.isoformat()}（可用区间 "
             f"{days[0].isoformat()} ~ {days[-1].isoformat()}）。"
             f"{_CALENDAR_FIX_HINT}")
