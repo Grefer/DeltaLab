@@ -38,7 +38,7 @@ jobs:
             label: windows-x86_64
             artifact_glob: dist/DeltaLab
             archive_ext: zip
-          - os: macos-14          # Apple Silicon (arm64)
+          - os: macos-15          # Apple Silicon (arm64)
             label: macos-arm64
             artifact_glob: dist/DeltaLab.app
             archive_ext: zip
